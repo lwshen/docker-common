@@ -40,12 +40,8 @@ Use empty target databases, the same or a newer PostgreSQL major version, and
 matching extension packages/preload configuration. Backups do not include
 extension binaries, server configuration or replication setup.
 
-Build the restore image you need from the repository root:
-
-```sh
-docker build -f postgres-restore-s3/Dockerfile -t postgres-restore-s3:local .
-docker build -f postgres-restore-file/Dockerfile -t postgres-restore-file:local .
-```
+Published restore images support amd64 and arm64; no local build is required.
+The commands below pull the latest image before running.
 
 The examples below restore an **all-database bundle** using a superuser connected
 to the existing `postgres` maintenance database. Missing databases are created
@@ -58,7 +54,7 @@ with their original names; existing databases are not dropped.
 a specific backup, download it and use the local-file command.
 
 ```sh
-docker run --rm \
+docker run --rm --pull=always \
   -e S3_ACCESS_KEY_ID=key \
   -e S3_SECRET_ACCESS_KEY=secret \
   -e S3_BUCKET=my-bucket \
@@ -67,21 +63,21 @@ docker run --rm \
   -e POSTGRES_USER=postgres \
   -e POSTGRES_PASSWORD=password \
   -e POSTGRES_DATABASE=postgres \
-  postgres-restore-s3:local
+  shenlw/postgres-restore-s3:latest
 ```
 
 **From a local file:** mount the backup directory read-only; `BACKUP_FILE` is the
 path inside the container.
 
 ```sh
-docker run --rm \
+docker run --rm --pull=always \
   -v /absolute/path/to/backups:/backup:ro \
   -e BACKUP_FILE=/backup/all_TIMESTAMP.tar.gz \
   -e POSTGRES_HOST=host.docker.internal \
   -e POSTGRES_USER=postgres \
   -e POSTGRES_PASSWORD=password \
   -e POSTGRES_DATABASE=postgres \
-  postgres-restore-file:local
+  shenlw/postgres-restore-file:latest
 ```
 
 Adjust options before the image name as needed:
