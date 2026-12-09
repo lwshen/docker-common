@@ -10,6 +10,105 @@ Docker:
 $ docker run -e S3_ACCESS_KEY_ID=key -e S3_SECRET_ACCESS_KEY=secret -e S3_BUCKET=my-bucket -e S3_PREFIX=backup -e POSTGRES_DATABASE=dbname -e POSTGRES_USER=user -e POSTGRES_PASSWORD=password -e POSTGRES_HOST=localhost shenlw/postgres-backup-s3
 ```
 
+## Restore a backup
+
+### 1. Prepare the target
+
+Use a target PostgreSQL server with the same or a newer major version and matching
+extension packages/preload configuration. Start with empty target databases; a
+restore does not automatically replace existing data. Keep `DROP_PUBLIC=no`.
+Provide enough temporary disk space in the restore container for the downloaded
+backup and uncompressed SQL (the entire bundle for all-database backups).
+
+Choose the connection database according to the backup format:
+
+| Backup                                       | Restore settings                                                                                                                                           |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Single database (`dbname_TIMESTAMP.sql.gz`)  | Create an empty target database first and set `POSTGRES_DATABASE` to its name.                                                                             |
+| All-database bundle (`all_TIMESTAMP.tar.gz`) | Connect to an existing maintenance database with `POSTGRES_DATABASE=postgres`, using a superuser. Missing databases are created with their original names. |
+
+The examples below restore an all-database bundle. Replace the connection details
+and paths with your own. `POSTGRES_HOST` must be reachable from the restore
+container: for a database in Docker, add `--network=your-network` to `docker run`
+and use its service/container name. `localhost` refers to the restore container
+itself; on Docker Desktop, use `host.docker.internal` for a database on the host.
+
+Build the restore image you need from the repository root:
+
+```sh
+docker build -f postgres-restore-s3/Dockerfile -t postgres-restore-s3:local .
+docker build -f postgres-restore-file/Dockerfile -t postgres-restore-file:local .
+```
+
+### 2. Restore from S3 or a local file
+
+**From S3:** the image selects the newest supported backup under `S3_PREFIX` by
+object modification time (with the key as a tie-breaker). It does not filter by
+`POSTGRES_DATABASE`. Use a prefix containing only the backups you intend to
+restore. To choose a specific backup, download that object and use the local-file
+method below.
+
+```sh
+docker run --rm \
+  -e S3_ACCESS_KEY_ID=key \
+  -e S3_SECRET_ACCESS_KEY=secret \
+  -e S3_BUCKET=my-bucket \
+  -e S3_PREFIX=backup \
+  -e S3_REGION=us-west-1 \
+  -e POSTGRES_HOST=host.docker.internal \
+  -e POSTGRES_PORT=5432 \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=password \
+  -e POSTGRES_DATABASE=postgres \
+  -e DROP_PUBLIC=no \
+  postgres-restore-s3:local
+```
+
+For S3-compatible storage, also pass `-e S3_ENDPOINT=https://your-s3-endpoint`
+and the appropriate `S3_REGION`.
+
+**From a local file:** place the chosen backup in a local directory and mount it
+read-only. `BACKUP_FILE` is the path inside the container.
+
+```sh
+docker run --rm \
+  -v /absolute/path/to/backups:/backup:ro \
+  -e BACKUP_FILE=/backup/all_TIMESTAMP.tar.gz \
+  -e POSTGRES_HOST=host.docker.internal \
+  -e POSTGRES_PORT=5432 \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=password \
+  -e POSTGRES_DATABASE=postgres \
+  -e DROP_PUBLIC=no \
+  postgres-restore-file:local
+```
+
+Add any of these options before the image name when needed:
+
+- To restore only `app` from an all-database bundle, add `-e RESTORE_DATABASE=app`.
+  Keep `POSTGRES_DATABASE=postgres`; the database restores to its original name.
+- To restore a single-database `.sql.gz`, set `POSTGRES_DATABASE` to the empty
+  target database and, for local files, change `BACKUP_FILE` to the SQL backup.
+  Do not set `RESTORE_DATABASE` for this format.
+- For encrypted backups, keep the `.enc` filename and pass
+  `-e ENCRYPTION_PASSWORD=your-backup-password`; decryption is automatic.
+- To restore roles and memberships from a bundle, add `-e RESTORE_ROLES=true`.
+  Existing role definitions/passwords are preserved by default. Otherwise,
+  provision any roles referenced by policies or other SQL before restoring.
+  See [Restoring bundles](#restoring-bundles) for role and tablespace options.
+
+### 3. Verify the result
+
+Run the container in the foreground as shown above. Confirm that it exits with
+status `0` (`echo $?` immediately after `docker run`) and prints `Restore complete`.
+Connect to each restored database and check expected schemas, tables, row counts
+and application queries before using it.
+
+Validation runs before restore SQL, but SQL errors can leave earlier changes
+committed. If a restore fails, fix the reported issue and retry on a clean target.
+For more options, see the [S3 restore README](../postgres-restore-s3/README.md)
+and [local-file restore README](../postgres-restore-file/README.md).
+
 ## Environment variables
 
 | Variable                      | Default   | Required | Description                                                                                                                |
