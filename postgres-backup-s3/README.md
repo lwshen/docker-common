@@ -1,180 +1,160 @@
 # postgres-backup-s3
 
-Backup PostgresSQL to S3 (supports periodic backups)
+Back up PostgreSQL to S3 or S3-compatible storage, once or on a schedule.
 
-## Usage
-
-Docker:
+## Back up
 
 ```sh
-$ docker run -e S3_ACCESS_KEY_ID=key -e S3_SECRET_ACCESS_KEY=secret -e S3_BUCKET=my-bucket -e S3_PREFIX=backup -e POSTGRES_DATABASE=dbname -e POSTGRES_USER=user -e POSTGRES_PASSWORD=password -e POSTGRES_HOST=localhost shenlw/postgres-backup-s3
+docker run --rm \
+  -e S3_ACCESS_KEY_ID=key \
+  -e S3_SECRET_ACCESS_KEY=secret \
+  -e S3_BUCKET=my-bucket \
+  -e S3_PREFIX=backup \
+  -e POSTGRES_HOST=host.docker.internal \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=password \
+  -e POSTGRES_DATABASE=all \
+  shenlw/postgres-backup-s3
 ```
 
-## Environment variables
+Replace the example credentials and host. On Docker Desktop,
+`host.docker.internal` reaches the host; for PostgreSQL in Docker, add
+`--network=your-network` and use its service/container name. `localhost` refers to
+the backup or restore container itself.
 
-| Variable                      | Default   | Required | Description                                                                                                                |
-| ----------------------------- | --------- | -------- | -------------------------------------------------------------------------------------------------------------------------- |
-| POSTGRES_DATABASE             |           | Y        | Database to back up, or 'all' for all connectable, valid databases (including templates)                                   |
-| POSTGRES_HOST                 |           | Y        | The PostgreSQL host                                                                                                        |
-| POSTGRES_PORT                 | 5432      |          | The PostgreSQL port                                                                                                        |
-| POSTGRES_USER                 |           | Y        | The PostgreSQL user                                                                                                        |
-| POSTGRES_PASSWORD             |           | Y        | The PostgreSQL password                                                                                                    |
-| POSTGRES_EXTRA_OPTS           | `auto`    |          | `auto` means `--no-owner --no-acl --no-tablespaces` for single and `all` backups. Explicit options replace these defaults. |
-| POSTGRES_MAINTENANCE_DATABASE | postgres  |          | Existing database used to enumerate databases and export global definitions for `all`.                                     |
-| POSTGRES_DUMP_ROLE_PASSWORDS  | false     |          | Include role password hashes in `all` backups. Set to `true` only when restoring source passwords is intended.             |
-| POSTGRES_SOURCE_IMAGE         |           |          | Optional source server image tag or digest to record in the backup metadata.                                               |
-| S3_ACCESS_KEY_ID              |           | Y        | Your AWS access key                                                                                                        |
-| S3_SECRET_ACCESS_KEY          |           | Y        | Your AWS secret key                                                                                                        |
-| S3_BUCKET                     |           | Y        | Your AWS S3 bucket path                                                                                                    |
-| S3_PREFIX                     | backup    |          | Path prefix in your bucket                                                                                                 |
-| S3_REGION                     | us-west-1 |          | The AWS S3 bucket region                                                                                                   |
-| S3_ENDPOINT                   |           |          | The AWS Endpoint URL, for S3 Compliant APIs such as [minio](https://minio.io)                                              |
-| S3_S3V4                       | no        |          | Set to `yes` to enable AWS Signature Version 4, required for [minio](https://minio.io) servers                             |
-| SCHEDULE                      |           |          | Backup schedule time, see explainatons below                                                                               |
-| ENCRYPTION_PASSWORD           |           |          | Password to encrypt the backup. Can be decrypted using `openssl aes-256-cbc -d -in backup.sql.gz.enc -out backup.sql.gz`   |
-| DELETE_OLDER_THAN             |           |          | Delete old backups, see explanation and warning below                                                                      |
+| `POSTGRES_DATABASE` | Backup format | Contents                                                                                              |
+| ------------------- | ------------- | ----------------------------------------------------------------------------------------------------- |
+| A database name     | `.sql.gz`     | Compressed SQL for that database                                                                      |
+| `all`               | `.tar.gz`     | SQL per connectable, valid database (including templates), roles, tablespaces, checksums and metadata |
 
-### Backup Validation and Environment Metadata
+Objects are stored as `S3_PREFIX/YYYYMMDD/DATABASE_TIMESTAMP.<format>`.
+Bundles contain `databases/<database>.sql`, `roles.sql`, `tablespaces.sql`,
+`manifest.json` and `COMPLETE`. Use the manifest to find exact filenames for
+unusual or case-conflicting database names.
 
-Dumping, compression, encryption and uploading are checked separately. A failure
-before upload leaves no new S3 object. Each invocation uses its own temporary
-directory; temporary files are removed on success or failure. Credentials are not
-printed by shell tracing.
+## Restore
 
-For single-database SQL backups, provide enough temporary disk space for the uncompressed SQL and its compressed
-(and, when enabled, encrypted) copies. A full temporary disk fails the backup
-before upload.
+### 1. Prepare
 
-New `.sql.gz` backups contain a leading SQL comment with a SHA-256 checksum of the
-SQL payload, source PostgreSQL versions, per-database extension versions and
-schemas, the preload configuration, and the dump client version. Set
-`POSTGRES_SOURCE_IMAGE` from your deployment configuration to record the source
-server image tag/digest too; it cannot be discovered from PostgreSQL automatically.
-Do not change extension versions during a backup. This metadata is not a copy of
-the extension binaries or the server's configuration files.
+Use empty target databases, the same or a newer PostgreSQL major version, and
+matching extension packages/preload configuration. Backups do not include
+extension binaries, server configuration or replication setup.
 
-The restore images verify this metadata and extension prerequisites before any
-restore SQL or `DROP_PUBLIC` operation. Old backups without the metadata remain
-supported, with a warning that source extension versions and payload checksums
-cannot be verified. The gzip integrity check still applies to old gzip backups.
+Published restore images support amd64 and arm64; no local build is required.
+The commands below pull the latest image before running.
 
-Build from the repository root so all three images use the same validation code:
+The examples below restore an **all-database bundle** using a superuser connected
+to the existing `postgres` maintenance database. Missing databases are created
+with their original names; existing databases are not dropped.
+
+### 2. Run either restore command
+
+**From S3:** selects the newest supported object by modification time under
+`S3_PREFIX`, regardless of `POSTGRES_DATABASE`. Use a dedicated prefix. To restore
+a specific backup, download it and use the local-file command.
+
+```sh
+docker run --rm --pull=always \
+  -e S3_ACCESS_KEY_ID=key \
+  -e S3_SECRET_ACCESS_KEY=secret \
+  -e S3_BUCKET=my-bucket \
+  -e S3_PREFIX=backup \
+  -e POSTGRES_HOST=host.docker.internal \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=password \
+  -e POSTGRES_DATABASE=postgres \
+  shenlw/postgres-restore-s3:latest
+```
+
+**From a local file:** mount the backup directory read-only; `BACKUP_FILE` is the
+path inside the container.
+
+```sh
+docker run --rm --pull=always \
+  -v /absolute/path/to/backups:/backup:ro \
+  -e BACKUP_FILE=/backup/all_TIMESTAMP.tar.gz \
+  -e POSTGRES_HOST=host.docker.internal \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=password \
+  -e POSTGRES_DATABASE=postgres \
+  shenlw/postgres-restore-file:latest
+```
+
+Adjust options before the image name as needed:
+
+| Scenario                   | Change                                                                                                                                   |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Single-database `.sql.gz`  | Create an empty target database, set `POSTGRES_DATABASE` to its name, and change `BACKUP_FILE` for local restores.                       |
+| One database from a bundle | Add `-e RESTORE_DATABASE=app`; keep `POSTGRES_DATABASE=postgres`. Only bundles support this option.                                      |
+| Encrypted backup           | Keep the `.enc` filename and add `-e ENCRYPTION_PASSWORD=your-backup-password`.                                                          |
+| Restore bundle roles       | Add `-e RESTORE_ROLES=true`; existing role definitions/passwords are preserved. Otherwise, provision roles referenced by SQL beforehand. |
+| S3-compatible storage      | Add `-e S3_ENDPOINT=https://your-s3-endpoint` and the appropriate `S3_REGION`.                                                           |
+
+Keep `DROP_PUBLIC=no` (the default); bundles reject `yes`. Role and tablespace
+scripts apply cluster-wide even when selecting one database. New bundle roles
+have no password unless the backup explicitly included password hashes.
+
+### 3. Verify
+
+Confirm exit status `0` (`echo $?` immediately after `docker run`) and the message
+`Restore complete`, then check restored tables, row counts and application queries.
+SQL errors can leave earlier changes committed; retry on a clean target.
+
+See the [S3 restore](../postgres-restore-s3/README.md) and
+[local-file restore](../postgres-restore-file/README.md) READMEs for advanced
+role/tablespace options, validation and legacy formats. Old `.tar` bundles are
+not supported.
+
+## Backup configuration
+
+Required: `POSTGRES_HOST`, `POSTGRES_DATABASE`, `POSTGRES_USER`,
+`POSTGRES_PASSWORD`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`.
+
+| Optional variable               | Default     | Purpose                                                                         |
+| ------------------------------- | ----------- | ------------------------------------------------------------------------------- |
+| `POSTGRES_PORT`                 | `5432`      | PostgreSQL port                                                                 |
+| `POSTGRES_EXTRA_OPTS`           | `auto`      | `--no-owner --no-acl --no-tablespaces`; explicit options replace these defaults |
+| `POSTGRES_MAINTENANCE_DATABASE` | `postgres`  | Existing database used to enumerate databases and export globals for `all`      |
+| `POSTGRES_DUMP_ROLE_PASSWORDS`  | `false`     | Include role password hashes in `all` backups                                   |
+| `POSTGRES_SOURCE_IMAGE`         | unset       | Record the source server image tag/digest in metadata                           |
+| `S3_PREFIX`                     | `backup`    | Object key prefix                                                               |
+| `S3_REGION`                     | `us-west-1` | Bucket region                                                                   |
+| `S3_ENDPOINT`                   | unset       | Endpoint for S3-compatible storage                                              |
+| `SCHEDULE`                      | unset       | Periodic schedule, e.g. `@daily`                                                |
+| `ENCRYPTION_PASSWORD`           | unset       | Encrypt the backup; the restore image uses the same password                    |
+| `DELETE_OLDER_THAN`             | unset       | Retention cutoff, e.g. `30 days ago`                                            |
+
+The container backs up immediately on every start. Without `SCHEDULE`, it exits;
+otherwise, periodic backups begin after the first successful backup. See
+[schedule syntax](https://pkg.go.dev/github.com/robfig/cron#hdr-Predefined_schedules).
+
+Retention requires a non-empty `S3_PREFIX` and deletes only matching generated
+backup filenames for the configured database older than the cutoff. Use a
+dedicated prefix; filenames alone cannot prove who uploaded an object.
+
+Extra `pg_dump` options apply to each database. For `all`, repeated
+`--exclude-database=PATTERN` options filter names (`*` and `?` are wildcards).
+Output file, format and compression options are managed by the tool. With the
+default options, ownership, grants and tablespace assignments are omitted;
+restored objects belong to the restoring user. Exports retain native encoding
+unless overridden.
+
+## Operational notes
+
+- Backups upload only after all exports succeed. New backups carry checksums and
+  source PostgreSQL/extension metadata, validated before restore SQL runs.
+  Legacy backups cannot provide the same source-version/checksum checks.
+- Each database has an independent snapshot. Avoid database, extension and role
+  DDL changes during backup; bundles are not synchronized across databases.
+- Allow temporary space for uncompressed SQL plus compressed/encrypted copies.
+  Bundle backup needs the largest uncompressed database plus the archive copies;
+  bundle restore needs space for the entire extracted bundle.
+
+To build the backup image locally, run from the repository root:
 
 ```sh
 docker build -f postgres-backup-s3/Dockerfile -t postgres-backup-s3:local .
 ```
 
-### All-database SQL bundles
-
-Keep `POSTGRES_DATABASE=all`. Each connectable, valid database (including `template1` and user templates) is exported
-separately as plain SQL using `pg_dump --create`, then packaged as one `.tar.gz` S3 object:
-
-- `databases/<database>.sql`: one readable SQL file per database, named after it. It creates the database, connects to it and loads schema and data.
-- `roles.sql`: cluster role definitions/memberships; password hashes are excluded unless `POSTGRES_DUMP_ROLE_PASSWORDS=true`.
-- `tablespaces.sql`: custom tablespace definitions, for optional disaster recovery.
-- `manifest.json`: exact database names mapped to their SQL files, per-file SHA-256 checksums and source environment metadata.
-- `COMPLETE`: checksum of the finalized manifest.
-
-Letters (including non-ASCII), digits, `_`, `-` and `.` are kept in file names;
-other characters are percent-encoded (`my/db` becomes `my%2Fdb.sql`). Names
-differing only in case get a suffix (`App~2.sql`) so they can be extracted on
-case-insensitive filesystems. `manifest.json` is the authoritative mapping.
-
-The bundle is uploaded only after every export succeeds. S3 exposes the completed
-object atomically; restore rejects incomplete bundles and validates every file's
-checksum before connecting to the target. Each SQL file is compressed into the
-bundle right after its export, so temporary disk space must accommodate the
-largest uncompressed database, the compressed bundle and an additional encrypted
-copy when enabled. Extension binaries, configuration files and replication setup
-are not included. Database snapshots are independent; this is not a synchronized
-snapshot across databases. Avoid database/extension/role DDL changes during the backup.
-
-With `POSTGRES_EXTRA_OPTS=auto`, ownership, grants and tablespace assignments are
-omitted, so restored objects belong to the restoring user. Extra `pg_dump` options
-are forwarded to each database export. Repeated `--exclude-database=PATTERN` (or
-`--exclude-database PATTERN`) options filter the database list; `*` and `?` match
-names, and double quotes preserve literal case. Output file, format and
-compression options remain managed by the tool.
-
-### Restoring bundles
-
-Use either restore image with `POSTGRES_DATABASE=postgres` (an existing maintenance
-database, never `all`). For local files, mount the bundle and set
-`BACKUP_FILE=/backup/all_TIMESTAMP.tar.gz`; the S3 image selects the latest supported
-backup in its prefix. New databases use their original names and creation settings.
-Existing databases should be empty; the restore does not drop them and keeps their
-own database-level settings. Bundles from the previous `.tar` format are rejected.
-
-| Variable               | Default  | Bundle behavior                                                                                                            |
-| ---------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------- |
-| RESTORE_DATABASE       | unset    | Restore all databases; set an exact source database name to restore only that database.                                    |
-| RESTORE_ROLES          | false    | Skip the global role script. Enable to restore new roles and memberships.                                                  |
-| RESTORE_EXISTING_ROLES | preserve | When roles are enabled, preserve existing role definitions/passwords. `apply` permits source alterations.                  |
-| RESTORE_TABLESPACES    | false    | Skip tablespace definitions. Enable only after preparing source paths on the target; existing definitions are not skipped. |
-
-Existing roles can also be provisioned separately. Named roles referenced by row
-security policies or other SQL must exist. New roles have no password unless
-password hashes were explicitly included in the backup. Global scripts apply
-cluster-wide even when `RESTORE_DATABASE` selects one database. `DROP_PUBLIC=yes`
-is rejected for bundles.
-
-To inspect a bundle or restore one database by hand with a recent `psql`
-(PostgreSQL 18, or a 17.6/16.10-era patch release that understands `\restrict`):
-
-```sh
-tar -xzf all_TIMESTAMP.tar.gz
-cat manifest.json
-psql -d postgres -f databases/app.sql
-```
-
-If the database already exists, `psql` reports that `CREATE DATABASE` failed and
-continues loading into the existing database.
-
-### Single-database and legacy SQL backups
-
-A specific `POSTGRES_DATABASE=dbname` keeps the existing `.sql.gz` format. With
-`POSTGRES_EXTRA_OPTS=auto`, it retains the previous
-`--no-owner --no-acl --no-tablespaces` defaults. Explicit options replace that list.
-`RESTORE_DATABASE` is rejected for single-database and legacy SQL. Legacy `.sql`, `.sql.gz`, `.zip` and `.sql.gz.enc`
-files remain supported by the file restore image; S3 supports the gzip formats.
-Legacy all-database SQL restores still create missing roles and preserve existing
-roles by default, unlike bundles where role restoration is opt-in.
-
-### Automatic Periodic Backups
-
-The container runs one backup immediately on every start, including restarts.
-Without `SCHEDULE`, it exits after that backup. If the initial backup fails, the
-container exits with an error before starting the scheduler.
-
-Set the `SCHEDULE` environment variable, for example `-e SCHEDULE="@daily"`, to
-continue with periodic backups after the initial backup succeeds.
-
-More information about the scheduling can be found [here](https://pkg.go.dev/github.com/robfig/cron?utm_source=godoc#hdr-Predefined_schedules).
-
-### Delete Old Backups
-
-You can additionally set the `DELETE_OLDER_THAN` environment variable like `-e DELETE_OLDER_THAN="30 days ago"` to delete old backups.
-
-WARNING: this will delete all files in the S3_PREFIX path, not just those created by this script.
-
-### Encryption
-
-You can additionally set the `ENCRYPTION_PASSWORD` environment variable like `-e ENCRYPTION_PASSWORD="superstrongpassword"` to encrypt the backup. Decrypt with `openssl aes-256-cbc -d -in backup.tar.gz.enc -out backup.tar.gz` for bundles, or use the corresponding `.sql.gz` filenames for single-database backups.
-
-### Retention safety and encoding
-
-`DELETE_OLDER_THAN` requires a non-empty `S3_PREFIX` (neither empty nor `/`).
-Cleanup only matches this database's generated `PREFIX/YYYYMMDD/DATABASE_TIMESTAMP`
-backup filenames, including legacy timestamps and encrypted files. Other objects
-and backups for other databases are retained. Use a dedicated backup prefix;
-filenames alone cannot prove who uploaded an object.
-
-Exports use the database's native encoding unless explicitly overridden in
-`POSTGRES_EXTRA_OPTS`. Legacy SQL restores preserve original bytes, including
-LATIN1, WIN1252 and SQL_ASCII. Missing permission to read preload configuration
-produces a warning and records unknown metadata rather than failing the backup.
-
-Restores allow the same or a newer PostgreSQL major version; restoring to an older
-major is rejected. Extension versions still must match by default. Set
-`RESTORE_ALLOW_EXTENSION_VERSION_MISMATCH=true` only after reviewing extension
-migration compatibility; availability and dependency checks remain enabled.
+See [shared validation](../postgres-common/README.md) for implementation details
+and tests.
